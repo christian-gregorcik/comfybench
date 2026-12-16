@@ -1,0 +1,12 @@
+[project]
+name = "comfybench"
+version = "0.1.0"
+description = "Benchmark-labb för ComfyUI-arbetsflöden: färgtrohet, skärpa, determinism och tid per bild"
+requires-python = ">=3.10"
+dependencies = ["numpy", "pillow"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
