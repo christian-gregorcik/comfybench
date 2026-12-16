@@ -1,14 +1,19 @@
-"""Minimal klient mot ComfyUI:s HTTP-API: skicka ett arbetsflöde, vänta, hämta bilderna."""
+"""Small client for ComfyUI's HTTP API: queue a workflow, wait for it, fetch the images."""
+
 from __future__ import annotations
 
 import io
 import json
+import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 
 from PIL import Image
+
+_SAFE_UPLOAD = re.compile(r"^[A-Za-z0-9_.-]{1,64}\.png$")
 
 
 class ComfyError(RuntimeError):
@@ -16,66 +21,84 @@ class ComfyError(RuntimeError):
 
 
 class ComfyClient:
-    def __init__(self, base: str = "http://127.0.0.1:8188", timeout: float = 600):
+    def __init__(self, base: str = "http://127.0.0.1:8188", timeout: float = 600, request_timeout: float = 60):
+        parts = urllib.parse.urlsplit(base)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            raise ValueError(f"not an http(s) URL: {base!r}")
         self.base = base.rstrip("/")
         self.timeout = timeout
+        self.request_timeout = request_timeout
         self.client_id = uuid.uuid4().hex
 
-    def _req(self, path: str, data: dict | None = None):
-        body = json.dumps(data).encode() if data is not None else None
-        req = urllib.request.Request(self.base + path, data=body, headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=60) as r:
-            return r.read()
+    def _request(self, path: str, data: bytes | None = None, headers: dict | None = None) -> bytes:
+        req = urllib.request.Request(self.base + path, data=data, headers=headers or {})
+        try:
+            with urllib.request.urlopen(req, timeout=self.request_timeout) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            # ComfyUI explains rejected workflows in the body, e.g. which node input is invalid.
+            raise ComfyError(f"{path}: HTTP {e.code}: {e.read().decode(errors='replace')[:500]}") from None
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            raise ComfyError(f"{path}: cannot reach ComfyUI at {self.base} ({e})") from None
+
+    def _json(self, path: str, payload: dict | None = None):
+        body = json.dumps(payload).encode() if payload is not None else None
+        headers = {"Content-Type": "application/json"} if body else None
+        return json.loads(self._request(path, body, headers))
 
     def alive(self) -> bool:
         try:
-            self._req("/system_stats")
+            self._json("/system_stats")
             return True
-        except OSError:
+        except ComfyError:
             return False
 
     def submit(self, graph: dict) -> str:
-        try:
-            res = json.loads(self._req("/prompt", {"prompt": graph, "client_id": self.client_id}))
-        except urllib.error.HTTPError as e:  # ComfyUI svarar 400 med nodfel som JSON
-            raise ComfyError(e.read().decode(errors="replace")[:500]) from e
+        res = self._json("/prompt", {"prompt": graph, "client_id": self.client_id})
         if res.get("node_errors"):
-            raise ComfyError(json.dumps(res["node_errors"])[:500])
+            raise ComfyError(f"workflow rejected: {json.dumps(res['node_errors'])[:500]}")
         return res["prompt_id"]
 
     def wait(self, prompt_id: str, poll: float = 0.5) -> dict:
-        t0 = time.monotonic()
-        while time.monotonic() - t0 < self.timeout:
-            hist = json.loads(self._req(f"/history/{prompt_id}"))
-            if prompt_id in hist:
-                entry = hist[prompt_id]
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
+            history = self._json(f"/history/{urllib.parse.quote(prompt_id)}")
+            if prompt_id in history:
+                entry = history[prompt_id]
                 status = entry.get("status", {})
                 if status.get("status_str") == "error":
-                    raise ComfyError(json.dumps(status.get("messages", []))[:500])
-                return entry
+                    raise ComfyError(f"execution failed: {json.dumps(status.get('messages', []))[:500]}")
+                if status.get("completed", True):
+                    return entry
             time.sleep(poll)
-        raise ComfyError(f"tidsgräns efter {self.timeout} s")
+        raise ComfyError(f"gave up after {self.timeout:.0f} s waiting for {prompt_id}")
 
     def images(self, entry: dict) -> list[Image.Image]:
         out = []
         for node in entry.get("outputs", {}).values():
             for im in node.get("images", []):
-                q = urllib.parse.urlencode({"filename": im["filename"], "subfolder": im["subfolder"], "type": im["type"]})
-                out.append(Image.open(io.BytesIO(self._req("/view?" + q))).convert("RGB"))
+                query = urllib.parse.urlencode({"filename": im["filename"], "subfolder": im.get("subfolder", ""), "type": im.get("type", "output")})
+                out.append(Image.open(io.BytesIO(self._request("/view?" + query))).convert("RGB"))
         return out
 
     def run(self, graph: dict) -> tuple[list[Image.Image], float]:
-        t0 = time.monotonic()
-        entry = self.wait(self.submit(graph))
-        return self.images(entry), time.monotonic() - t0
+        """Queues a workflow and returns its images and the wall-clock seconds it took."""
+        start = time.monotonic()
+        images = self.images(self.wait(self.submit(graph)))
+        if not images:
+            raise ComfyError("workflow finished without producing an image")
+        return images, time.monotonic() - start
 
     def upload(self, img: Image.Image, name: str) -> str:
-        """Laddar upp en bild till ComfyUI:s input-mapp (multipart) och returnerar filnamnet."""
-        buf = io.BytesIO(); img.save(buf, "PNG")
+        """Uploads an image to ComfyUI's input folder and returns the name to use in LoadImage."""
+        if not _SAFE_UPLOAD.match(name):
+            raise ValueError(f"unsafe upload name: {name!r}")
+        buf = io.BytesIO()
+        img.save(buf, "PNG")
         boundary = uuid.uuid4().hex
-        body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{name}\"\r\n"
-                f"Content-Type: image/png\r\n\r\n").encode() + buf.getvalue() + f"\r\n--{boundary}--\r\n".encode()
-        req = urllib.request.Request(self.base + "/upload/image", data=body,
-                                     headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
-        with urllib.request.urlopen(req, timeout=60) as r:
-            return json.loads(r.read())["name"]
+        body = (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{name}\"\r\n"
+            "Content-Type: image/png\r\n\r\n"
+        ).encode() + buf.getvalue() + f"\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n--{boundary}--\r\n".encode()
+        res = json.loads(self._request("/upload/image", body, {"Content-Type": f"multipart/form-data; boundary={boundary}"}))
+        return res["name"]

@@ -1,0 +1,28 @@
+{
+  "checkpoint": "sd_turbo.safetensors",
+  "width": 512,
+  "height": 512,
+  "seeds": [0, 1],
+  "steps": [1, 2],
+  "img2img_denoise": 0.35,
+  "cases": [
+    {
+      "name": "red-sneaker",
+      "prompt": "studio product photo of a red sneaker on a white background, soft light",
+      "negative": "blurry, lowres, text, watermark",
+      "color": "#c8102e"
+    },
+    {
+      "name": "blue-mug",
+      "prompt": "product photo of a blue ceramic mug on a light wooden table",
+      "negative": "blurry, lowres, text, watermark",
+      "color": "#1f4e9c"
+    },
+    {
+      "name": "green-bottle",
+      "prompt": "product photo of a green glass bottle, white seamless background",
+      "negative": "blurry, lowres, text, watermark",
+      "color": "#2e7d32"
+    }
+  ]
+}

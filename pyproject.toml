@@ -1,12 +1,29 @@
 [project]
 name = "comfybench"
-version = "0.1.0"
-description = "Benchmark-labb för ComfyUI-arbetsflöden: färgtrohet, skärpa, determinism och tid per bild"
+version = "0.2.0"
+description = "Benchmark lab for ComfyUI workflows: colour fidelity, coverage, sharpness, determinism and time per image"
+readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["numpy", "pillow"]
+dependencies = ["numpy>=1.24", "pillow>=10"]
 
 [project.optional-dependencies]
-test = ["pytest"]
+test = ["pytest>=8"]
+
+[project.scripts]
+comfybench = "comfybench.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["comfybench"]
+
+[tool.setuptools.package-data]
+comfybench = ["workflows/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 130
